@@ -17,7 +17,7 @@ export interface InstalledExtension {
 
 /**
  * What each optional capability needs: one extension at a version, every
- * function it holds owned by a superuser or a platform role, and for one
+ * function it holds owned by a superuser or a trusted owner role, and for one
  * only a superuser may install (pgvector: no `trusted` in its control file)
  * the extension itself owned so too. A trusted extension (`pg_trgm`) is
  * owned by whoever made it, but its functions by the bootstrap superuser
@@ -45,7 +45,7 @@ const EXTENSION_NAMES: readonly ExtensionName[] = CAPABILITY_EXTENSIONS.map(
 
 /**
  * Each extension's schema and version, whether its owner is a superuser or
- * a platform role (`$2`), and whether every function it holds is: our
+ * a trusted owner role (`$2`), and whether every function it holds is: our
  * statements call its operators and casts by name, so whoever could replace
  * one of its functions could run code as the search login.
  */

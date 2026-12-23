@@ -334,8 +334,8 @@ export type SearchNumberSetting = {
 /**
  * What each number may take. pgvector's own GUC bounds for `ef_search`
  * (1 to 1,000), `m` (2 to 100) and `ef_construction` (4 to 1,000), its
- * `src/hnsw.h` at v0.8.7; the rest, above the competitors'
- * published ceilings (Typesense 250 a page, Convex 256 vector results).
+ * `src/hnsw.h` at v0.8.7; the rest are chosen, each bounding the work
+ * one call can cause.
  */
 export const SEARCH_SETTINGS_BOUNDS = {
   defaultResultLimit: { minimum: 1, maximum: 1_000 },
@@ -384,24 +384,23 @@ export const SEARCH_SETTINGS_BOUNDS = {
 };
 
 /**
- * Each setting when no layer sets it: `limit` 20 and at most 100; pgvector's defaults (`ef_search` 40, `m` 16,
+ * Each setting when the configuration does not set it: `limit` 20 and at most 100; pgvector's defaults (`ef_search` 40, `m` 16,
  * `ef_construction` 64, README); 40 candidates and `k` 60 as the usual hybrid
  * guide, OpenSearch and Elasticsearch use (Supabase's guide uses 50); `bounded`
  * so a keyword score sits in [0, 1); `simple` and `cosine`;
  * pgvector's `hnsw.max_scan_tuples` (20,000, README "Iterative Index
  * Scans") and pg_trgm's `word_similarity_threshold` (0.6, pg_trgm docs);
  * `ts_headline`'s fragments and words, filter counts and backfill sizes
- * are. A sync batch's 2,048 rows at most and one provider call
+ * are chosen. A sync batch's 2,048 rows at most and one provider call
  * per batch are OpenAI's input ceiling (`openai-node`
  * `EmbeddingCreateParams.input`: "2048 dimensions or less"); the 300 s
  * lease is Supabase's automatic embeddings' visibility timeout; 32 KiB of
  * text sits within 8,192 tokens for English (the OpenAI guide's model
- * table); batch, attempts and retry waits are. One catch-up
- * batch before a query bounds what a query waits for to one provider call
- *.
- * Query length, timeout, write size, index count, embedded documents, field count and text
- * sizes are, and so is the 100,000 documents an index's count
- * reads before it answers "at least"; a document's whole `tsvector` must stay under
+ * table); batch size, attempts and retry waits are chosen. One catch-up
+ * batch before a query bounds what a query waits for to one provider call.
+ * Query length, timeout, write size, index count, embedded documents, field
+ * count and text sizes are chosen, and so is the 100,000 documents an index's
+ * count reads before it answers "at least"; a document's whole `tsvector` must stay under
  * 1 MB (PostgreSQL 18 docs, 12.11 Limitations).
  */
 export const DEFAULT_SEARCH_SETTINGS = {
