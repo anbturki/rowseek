@@ -70,6 +70,8 @@ You need Docker, and `curl` to make the calls.
 
 ## Use it on your database
 
+The server is the image `ghcr.io/anbturki/rowseek:next`, for amd64 and arm64.
+
 Run this once as an administrator, with your own role names. It needs PostgreSQL 16 or later; the server is tested on 17 and 18.
 
 ```sql
@@ -162,6 +164,7 @@ Text and queries are sent to an embedding model only for an index made with `emb
 - **A rare match behind many hidden ones is slow to reach.** The server reads up to 1,000 hits for one page. Past that it returns a short page with a cursor, which also tells the caller that rows it cannot read matched.
 - **`TRUNCATE` is not followed.** Rebuild the index after one. Until then the removed rows are never returned, since every hit is read back from the table.
 - **Making an index briefly locks its table for writes,** while the trigger is added.
+- **An edited row leaves the results until its new text is indexed.** That is usually before the next query answers. While an embedding service is down it can last longer, so old text is never matched for someone who may only read the new one.
 - **There is no rate limit.** Put the server behind a proxy that has one before opening it to the internet.
 - **Indexed text is a second copy.** It lives in `_search`, which only the server's login and superusers can read.
 

@@ -161,15 +161,17 @@ function requireQueryVector(index: SearchIndexRecord, query: SearchQuery) {
   requireVectorOf(index, query.vector, "search_query_invalid");
 }
 
-/** What the query's mode needs, within the settings' bounds; the number of rows it may answer. */
-export function requireQuery(
+/** Everything a query can be refused for before its text is embedded, which may cost money; the number of rows it may answer. */
+export function requireQueryInput(
   index: SearchIndexRecord,
   query: SearchQuery,
   settings: SearchSettingsDocument,
 ): number {
   const limit = limitOf(query, settings);
-  if (query.mode !== SEARCH_MODE.vector) requireText(query, settings);
-  if (query.mode !== SEARCH_MODE.keyword) requireQueryVector(index, query);
+  const isEmbedded = query.vector === null && query.text !== null;
+  if (query.mode !== SEARCH_MODE.vector || isEmbedded) {
+    requireText(query, settings);
+  }
   const maxDistance = query.maxDistance ?? null;
   if (maxDistance !== null && !Number.isFinite(maxDistance)) {
     throwAppError("search_query_invalid");
@@ -177,4 +179,14 @@ export function requireQuery(
   requireFilters(index, query.filters ?? [], settings);
   requireTypoOnly(query);
   return limit;
+}
+
+/** What the query's mode needs, within the settings' bounds; the number of rows it may answer. */
+export function requireQuery(
+  index: SearchIndexRecord,
+  query: SearchQuery,
+  settings: SearchSettingsDocument,
+): number {
+  if (query.mode !== SEARCH_MODE.keyword) requireQueryVector(index, query);
+  return requireQueryInput(index, query, settings);
 }

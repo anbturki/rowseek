@@ -15,6 +15,7 @@ import type {
   SearchQuery,
 } from "./search-index";
 import type { CursorSeal, SearchEmbedders, SearchRows } from "./search-ports";
+import { requireQueryInput } from "./search-rules";
 import type { ScanBounds, SearchRowHit } from "./visible-page";
 import { readPage } from "./visible-query";
 
@@ -143,10 +144,12 @@ export async function runSearchQuery(
   }
   refuseExplain(request);
   const index = await engine.resolveIndex(request.index);
+  requireQueryInput(index, { ...request.query, limit }, settings);
   const columns = await readableColumnsOf(rows, caller, index);
   const notices = deps.catchUpNotices;
   await catchUp({ engine, rows, settings, embedders, notices, now }, index);
   const scope = scopeOf(request, index.id);
+  const position = await positionOf(deps, scope, request.cursor);
   const vector = await vectorOf(deps, request, index);
   const page = await readPage({
     read: {
@@ -161,7 +164,7 @@ export async function runSearchQuery(
       scan: { scanned: 0, reads: 0 },
     },
     settings,
-    position: await positionOf(deps, scope, request.cursor),
+    position,
     limit,
   });
   return {

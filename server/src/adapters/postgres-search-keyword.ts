@@ -6,7 +6,11 @@ import type {
   SearchKeywordScoreScaling,
   SearchSettingsDocument,
 } from "../constants";
-import { configurationOf, type SqlParams } from "./postgres-search-documents";
+import {
+  configurationOf,
+  currentSql,
+  type SqlParams,
+} from "./postgres-search-documents";
 import { filterSqlOf } from "./postgres-search-filters";
 import type { InstalledExtension } from "./postgres-search-probe";
 import { documentsTableOf } from "./postgres-search-tables";
@@ -68,10 +72,11 @@ export function keywordRanked(read: KeywordRead, params: SqlParams): string {
     NORMALIZATION_OF_SCALING[read.settings.keywordScoreScaling],
   );
   const filters = filterSqlOf(read.index, read.filters, params);
+  const current = currentSql(read.index, params);
   return `select m.key, m.score, pg_catalog.row_number() over (order by m.score desc, m.key) as rank
     from (select d.key, pg_catalog.ts_rank_cd(d.body, q.query, ${normalization}::pg_catalog.int4)::pg_catalog.float8 as score
       from ${documentsTableOf(read.index.id)} d, (select ${query} as query) q
-      where d.body operator(pg_catalog.@@) q.query and ${filters}) m`;
+      where d.body operator(pg_catalog.@@) q.query and ${filters} and ${current}) m`;
 }
 
 /**
@@ -87,8 +92,9 @@ export function typoRanked(
 ): string {
   const text = params.add(read.text);
   const filters = filterSqlOf(read.index, read.filters, params);
+  const current = currentSql(read.index, params);
   return `select d.key, ${trigram.schema}.word_similarity(${text}, d.content)::pg_catalog.float8 as score
     from ${documentsTableOf(read.index.id)} d
-    where ${text} operator(${trigram.schema}.<%) d.content and ${filters}
+    where ${text} operator(${trigram.schema}.<%) d.content and ${filters} and ${current}
     order by score desc, d.key`;
 }

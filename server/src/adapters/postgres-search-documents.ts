@@ -3,6 +3,7 @@ import type {
   SearchIndexRecord,
 } from "../application/search-index";
 import type { SearchSql, SearchSqlParam } from "./postgres-search-database";
+import { CHANGES } from "./postgres-search-schema";
 import { documentsTableOf } from "./postgres-search-tables";
 
 /** Numbered parameters for one statement: `add` answers the placeholder of the value it took. */
@@ -13,6 +14,15 @@ export class SqlParams {
     this.values.push(value);
     return `$${this.values.length}`;
   }
+}
+
+/** Leaves out documents older than their row: a caller allowed the row as it is now may not have been allowed its former text. */
+export function currentSql(
+  index: SearchIndexRecord,
+  params: SqlParams,
+): string {
+  const id = `${params.add(index.id)}::pg_catalog.uuid`;
+  return `not exists (select from ${CHANGES} c where c.index_id operator(pg_catalog.=) ${id} and c.key operator(pg_catalog.=) d.key)`;
 }
 
 /** The index's configuration as Postgres's own (`pg_catalog.english`), so no configuration of another schema stands in. */

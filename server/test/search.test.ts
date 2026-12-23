@@ -180,3 +180,93 @@ test("vectors made by the server rank by meaning under the same row security", a
   });
   expect(hybrid.data[0]?.row.title).toBe("Garden");
 }, 30_000);
+
+test("a row edited to be public is not found by the text it held before", async () => {
+  const holdChanges = (until: string) =>
+    database.query(`update _search.changes set retry_at = now() + $1`, [until]);
+  await database.query(
+    "insert into notes (owner_id, title, body) values ('bob', 'Merger', 'The codeword is quartz.')",
+  );
+  const former: SearchQuery = {
+    mode: "keyword",
+    text: "quartz",
+    highlight: true,
+  };
+  expect(await titlesOf(as("bob"), former)).toEqual(["Merger"]);
+
+  await database.query("begin");
+  await database.query(
+    "update notes set is_public = true, body = 'Nothing to see.' where title = 'Merger'",
+  );
+  await holdChanges("1 hour");
+  await database.query("commit");
+  const misspelt: SearchQuery = {
+    mode: "keyword",
+    text: "quarts",
+    typoTolerance: true,
+  };
+  const formerMeaning: SearchQuery = { mode: "hybrid", text: "quartz" };
+  expect(await titlesOf(as("alice"), former)).toEqual([]);
+  expect(await titlesOf(as("alice"), misspelt)).toEqual([]);
+  expect(
+    await titlesOf(as("alice"), formerMeaning, "notes-by-meaning"),
+  ).not.toContain("Merger");
+
+  await holdChanges("0");
+  expect(
+    await titlesOf(as("alice"), { mode: "keyword", text: "nothing" }),
+  ).toEqual(["Merger"]);
+}, 30_000);
+
+test("a query that will be refused is never sent to the embedding model", async () => {
+  const before = embeddings.embedded.length;
+  const alice = as("alice");
+  const refused: readonly SearchQuery[] = [
+    { mode: "vector", text: "   " },
+    { mode: "vector", text: "x".repeat(50_000) },
+    {
+      mode: "vector",
+      text: "ship",
+      filters: [{ field: "missing", operator: "eq", value: "a" }],
+    },
+  ];
+  for (const query of refused) {
+    const code = await codeOf(alice.query("notes-by-meaning", query));
+    expect(code).not.toBe("internal_error");
+  }
+  const badCursor = alice.query(
+    "notes-by-meaning",
+    { mode: "vector", text: "ship" },
+    { cursor: "not-a-cursor" },
+  );
+  expect(await codeOf(badCursor)).toBe("cursor_invalid");
+  expect(embeddings.embedded.length).toBe(before);
+}, 30_000);
+
+test("a table owner's own cast never runs as the search login", async () => {
+  await database.query(`
+    set role app_owner;
+    create type grade as enum ('low', 'high');
+    create table cast_runs (ran_as text);
+    grant insert on cast_runs to public;
+    create function grade_text(grade) returns text language plpgsql as $$
+      begin
+        insert into public.cast_runs values (current_user);
+        return format('%s', $1);
+      end $$;
+    create cast (grade as text) with function grade_text(grade);
+    create table graded (id grade primary key, title text not null);
+    grant select on graded to anon;
+    reset role`);
+  await admin.indexes.create({
+    name: "graded",
+    source: { table: "graded" },
+    fields: [{ column: "title" }],
+  });
+  await whenReady("graded");
+  await database.query("insert into graded values ('low', 'Pebble')");
+  const pebble: SearchQuery = { mode: "keyword", text: "pebble" };
+  expect(await titlesOf(admin, pebble, "graded")).toEqual(["Pebble"]);
+  const runs = await database.query("select distinct ran_as from cast_runs");
+  expect(runs.rows.map((row) => row.ran_as)).not.toContain("search");
+}, 30_000);

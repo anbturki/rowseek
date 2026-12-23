@@ -4,7 +4,11 @@ import type {
 } from "../application/search-index";
 import type { SearchSettingsDocument } from "../constants";
 import type { SearchSql } from "./postgres-search-database";
-import { configurationOf, SqlParams } from "./postgres-search-documents";
+import {
+  configurationOf,
+  currentSql,
+  SqlParams,
+} from "./postgres-search-documents";
 import { type KeywordRead, tsqueryOf } from "./postgres-search-keyword";
 import { documentsTableOf } from "./postgres-search-tables";
 
@@ -60,10 +64,11 @@ export async function withHighlights(
   const content = `pg_catalog.translate(d.content, ${params.add(MARKERS)}, '')`;
   const options = params.add(optionsOf(read.settings));
   const keys = params.add(hits.map((hit) => hit.key));
+  const current = currentSql(read.index, params);
   const rows = await sql.query(
     `select d.key, pg_catalog.ts_headline(${configuration}, ${content}, ${query}, ${options})
      from ${documentsTableOf(read.index.id)} d
-     where d.key operator(pg_catalog.=) any (${keys}::pg_catalog.text[])`,
+     where d.key operator(pg_catalog.=) any (${keys}::pg_catalog.text[]) and ${current}`,
     params.values,
   );
   const byKey = new Map(rows.map(([key, text]) => [String(key), String(text)]));

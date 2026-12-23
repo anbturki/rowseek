@@ -5,11 +5,12 @@ import type {
 } from "../application/search-index";
 import {
   SEARCH_HNSW_EF_SEARCH_MAXIMUM,
+  SEARCH_STALE_VECTOR_MODE,
   type SearchSettingsDocument,
 } from "../constants";
 import type { SearchCursor } from "./postgres-search-cursor";
 import type { SearchSql } from "./postgres-search-database";
-import type { SqlParams } from "./postgres-search-documents";
+import { currentSql, type SqlParams } from "./postgres-search-documents";
 import { filterSqlOf } from "./postgres-search-filters";
 import type { InstalledExtension } from "./postgres-search-probe";
 import {
@@ -44,6 +45,10 @@ function conditionsOf(read: VectorRead, nearness: string, params: SqlParams) {
     "d.embedding is not null",
     filterSqlOf(read.index, read.filters, params),
   ];
+  const staleVectors = read.index.vector?.embedding?.staleVectors;
+  if (staleVectors !== SEARCH_STALE_VECTOR_MODE.keep) {
+    conditions.push(currentSql(read.index, params));
+  }
   if (read.maxDistance !== null) {
     const bound = `${params.add(read.maxDistance)}::pg_catalog.float8`;
     conditions.push(`(${nearness}) operator(pg_catalog.<=) ${bound}`);

@@ -446,5 +446,5 @@ export const DEFAULT_SEARCH_SETTINGS = {
   queryCatchUpSplitSteps: 4,
   embedTimeoutMs: 30_000,
   embedMaxInputBytes: 32_768,
-  defaultStaleVectors: SEARCH_STALE_VECTOR_MODE.keep,
+  defaultStaleVectors: SEARCH_STALE_VECTOR_MODE.clear,
 } as const satisfies SearchSettingsDocument;

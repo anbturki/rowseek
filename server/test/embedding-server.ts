@@ -10,6 +10,7 @@ function vectorOf(text: string): readonly number[] {
 
 /** Answers `POST /embeddings` as a local model server does; nothing leaves this machine. */
 export function startEmbeddingServer() {
+  const embedded: string[] = [];
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -18,6 +19,7 @@ export function startEmbeddingServer() {
         readonly input: readonly string[];
         readonly model: string;
       };
+      embedded.push(...input);
       const data = input.map((text, index) => ({
         object: "embedding",
         index,
@@ -29,6 +31,8 @@ export function startEmbeddingServer() {
   });
   return {
     url: `http://127.0.0.1:${server.port}`,
+    /** Every text it was asked to embed. */
+    embedded,
     close: () => server.stop(true),
   };
 }

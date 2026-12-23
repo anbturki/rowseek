@@ -32,10 +32,21 @@ export function syncFunctionOf(indexId: string): string {
   return `${quotedIdentifier(SEARCH_SCHEMA)}.${quotedIdentifier(name)}`;
 }
 
+/** The first object id an ordinary role can make (PostgreSQL source, `FirstNormalObjectId`). */
+const FIRST_USER_OID = 16_384;
+
+/** The row's key as text. A cast of a type made in this database may be anyone's function and would run as this server's login, so such a key goes through its output function instead. */
+function keyTextOf(index: SearchIndexRecord, row: "old" | "new"): string {
+  const key = `${row}.${quotedIdentifier(index.source.keyColumn)}`;
+  const type = `pg_catalog.pg_typeof(${key})::pg_catalog.oid`;
+  return `case when ${type} operator(pg_catalog.<) ${FIRST_USER_OID}::pg_catalog.oid then (${key})::pg_catalog.text
+      else pg_catalog.format('%s', ${key}) end`;
+}
+
 /** Queues the row's key, or brings its queued change back to now with its tries cleared. */
 function queueStatement(index: SearchIndexRecord, row: "old" | "new") {
-  const key = quotedIdentifier(index.source.keyColumn);
-  return `insert into ${CHANGES} (index_id, key) values (${quotedLiteral(index.id)}::pg_catalog.uuid, (${row}.${key})::pg_catalog.text)
+  const key = keyTextOf(index, row);
+  return `insert into ${CHANGES} (index_id, key) values (${quotedLiteral(index.id)}::pg_catalog.uuid, ${key})
       on conflict (index_id, key) do update set changed_at = pg_catalog.clock_timestamp(), attempts = 0,
         retry_at = pg_catalog.clock_timestamp(), last_failure = null;`;
 }
@@ -44,9 +55,9 @@ function queueStatement(index: SearchIndexRecord, row: "old" | "new") {
 function clearStatement(index: SearchIndexRecord): string {
   const mode = index.vector?.embedding?.staleVectors;
   if (mode !== SEARCH_STALE_VECTOR_MODE.clear) return "";
-  const key = quotedIdentifier(index.source.keyColumn);
+  const key = keyTextOf(index, "old");
   return `if tg_op operator(pg_catalog.=) 'UPDATE' then
-      update ${documentsTableOf(index.id)} set embedding = null where key operator(pg_catalog.=) (old.${key})::pg_catalog.text;
+      update ${documentsTableOf(index.id)} set embedding = null where key operator(pg_catalog.=) (${key});
     end if;`;
 }
 
