@@ -1,0 +1,47 @@
+name: rowseek
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?make .env first, see README.md}
+      SEARCH_DB_PASSWORD: ${SEARCH_DB_PASSWORD:?make .env first, see README.md}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-3972}:5432"
+    volumes:
+      - ./examples/quickstart/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  search:
+    build: .
+    image: rowseek
+    environment:
+      SEARCH_DATABASE_URL: postgres://search:${SEARCH_DB_PASSWORD}@postgres:5432/postgres
+      SEARCH_ADMIN_KEY: ${SEARCH_ADMIN_KEY:?make .env first, see README.md}
+      SEARCH_JWT_SECRET: ${SEARCH_JWT_SECRET:?make .env first, see README.md}
+      SEARCH_JWT_ALLOWED_ROLES: authenticated
+      SEARCH_ANONYMOUS_ROLE: anon
+    ports:
+      - "127.0.0.1:${SEARCH_PORT:-3971}:3971"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Signs a demo user's token: docker compose run --rm token alice
+  token:
+    image: rowseek
+    profiles: [tools]
+    network_mode: none
+    environment:
+      SEARCH_JWT_SECRET: ${SEARCH_JWT_SECRET}
+    volumes:
+      - ./server/demo-token.ts:/app/server/demo-token.ts:ro
+    entrypoint: ["bun", "/app/server/demo-token.ts"]
+
+volumes:
+  postgres-data:

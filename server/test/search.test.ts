@@ -1,0 +1,182 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Client } from "pg";
+import {
+  type AdminClient,
+  createAdminClient,
+  createSearchClient,
+  SearchError,
+  type SearchQuery,
+} from "../../client/src/index";
+import { startEmbeddingServer } from "./embedding-server";
+import { OWNER_DATABASE_URL, startServer, tokenOf } from "./search-server";
+
+const INDEX = "notes";
+const HARBOUR: SearchQuery = { mode: "keyword", text: "harbour" };
+
+const database = new Client({ connectionString: OWNER_DATABASE_URL });
+let embeddings: ReturnType<typeof startEmbeddingServer>;
+let server: Awaited<ReturnType<typeof startServer>>;
+let admin: AdminClient;
+
+function clientOf(accessToken?: () => Promise<string>) {
+  return createSearchClient({ url: server.url, accessToken });
+}
+
+const as = (subject: string) => clientOf(() => tokenOf({ subject }));
+
+async function titlesOf(
+  client: ReturnType<typeof createSearchClient>,
+  query: SearchQuery,
+  index = INDEX,
+): Promise<readonly unknown[]> {
+  const titles: unknown[] = [];
+  for await (const hit of client.iterate(index, query, { limit: 1 })) {
+    titles.push(hit.row.title);
+  }
+  return titles.sort();
+}
+
+async function whenReady(index: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while ((await admin.indexes.get(index)).status !== "ready") {
+    if (Date.now() > deadline) throw new Error(`${index} never became ready`);
+    await Bun.sleep(50);
+  }
+}
+
+async function codeOf(work: Promise<unknown>): Promise<string | null> {
+  const error = await work.then(
+    () => null,
+    (failure: unknown) => failure,
+  );
+  if (error instanceof SearchError) return error.code;
+  throw new Error("expected a refusal", { cause: error });
+}
+
+beforeAll(async () => {
+  await database.connect();
+  embeddings = startEmbeddingServer();
+  server = await startServer(embeddings.url);
+  admin = createAdminClient({ url: server.url, adminKey: server.adminKey });
+});
+
+afterAll(async () => {
+  await server?.close();
+  embeddings?.close();
+  await database.end();
+});
+
+test("an index follows its table and answers each caller only the rows it may read", async () => {
+  await admin.indexes.create({
+    name: INDEX,
+    source: { table: "notes" },
+    fields: [{ column: "title", weight: "A" }, { column: "body" }],
+    filters: ["is_public"],
+  });
+  await whenReady(INDEX);
+
+  const alice = as("alice");
+  const bob = as("bob");
+  expect(await titlesOf(alice, HARBOUR)).toEqual([
+    "Harbour budget",
+    "Harbour walk",
+  ]);
+  expect(await titlesOf(bob, HARBOUR)).toEqual([
+    "Harbour salary",
+    "Harbour walk",
+  ]);
+  expect(await titlesOf(clientOf(), HARBOUR)).toEqual(["Harbour walk"]);
+  expect(await titlesOf(admin, HARBOUR)).toHaveLength(3);
+  expect(await titlesOf(alice, { mode: "keyword", text: "salary" })).toEqual(
+    [],
+  );
+
+  const [hit] = (await alice.query(INDEX, HARBOUR)).data;
+  expect(Object.keys(hit?.row ?? {})).not.toContain("moderator_note");
+
+  await database.query(
+    "insert into notes (owner_id, title, body) values ('alice', 'Ferry', 'The ferry leaves at noon.'), ('bob', 'Ferry pay', 'Ferry crew pay.')",
+  );
+  const ferry: SearchQuery = { mode: "keyword", text: "ferry" };
+  expect(await titlesOf(alice, ferry)).toEqual(["Ferry"]);
+
+  await database.query(
+    "update notes set title = 'Lantern', body = 'A lantern.' where title = 'Ferry'",
+  );
+  expect(await titlesOf(alice, ferry)).toEqual([]);
+  expect(await titlesOf(alice, { mode: "keyword", text: "lantern" })).toEqual([
+    "Lantern",
+  ]);
+
+  await database.query(
+    "update notes set owner_id = 'bob' where title = 'Lantern'",
+  );
+  expect(await titlesOf(alice, { mode: "keyword", text: "lantern" })).toEqual(
+    [],
+  );
+
+  await database.query("delete from notes where title = 'Ferry pay'");
+  expect(await titlesOf(bob, ferry)).toEqual([]);
+}, 30_000);
+
+test("no token, key or query gets a caller past its own role", async () => {
+  const forged = clientOf(() =>
+    tokenOf({ subject: "bob", secret: "another-secret-0123456789abcdefghij" }),
+  );
+  expect(await codeOf(forged.query(INDEX, HARBOUR))).toBe("token_invalid");
+  const asOwner = clientOf(() =>
+    tokenOf({ subject: "bob", role: "app_owner" }),
+  );
+  expect(await codeOf(asOwner.query(INDEX, HARBOUR))).toBe("token_invalid");
+
+  const alice = as("alice");
+  const explained = alice.query(INDEX, { ...HARBOUR, explain: true });
+  expect(await codeOf(explained)).toBe("admin_key_required");
+  const token = await tokenOf({ subject: "alice" });
+  const notAdmin = createAdminClient({ url: server.url, adminKey: token });
+  expect(await codeOf(notAdmin.indexes.list())).toBe("admin_key_required");
+
+  const first = await as("bob").query(INDEX, HARBOUR, { limit: 1 });
+  const cursor = first.nextCursor ?? "";
+  expect(await codeOf(alice.query(INDEX, HARBOUR, { cursor }))).toBe(
+    "cursor_invalid",
+  );
+
+  await admin.indexes.create({
+    name: "moderation",
+    source: { table: "notes" },
+    fields: [{ column: "moderator_note" }],
+  });
+  await whenReady("moderation");
+  const hidden: SearchQuery = { mode: "keyword", text: "sensitive" };
+  expect(await codeOf(alice.query("moderation", hidden))).toBe("forbidden");
+}, 30_000);
+
+test("vectors made by the server rank by meaning under the same row security", async () => {
+  await database.query("create extension if not exists vector");
+  await admin.indexes.create({
+    name: "notes-by-meaning",
+    source: { table: "notes" },
+    fields: [{ column: "title" }],
+    embedding: {
+      model: "self-hosted/all-minilm",
+      dimensions: 384,
+      columns: ["title", "body"],
+    },
+  });
+  await whenReady("notes-by-meaning");
+  const byMeaning: SearchQuery = {
+    mode: "vector",
+    text: "ship dock",
+    maxDistance: 0.5,
+  };
+  expect(await titlesOf(as("alice"), byMeaning, "notes-by-meaning")).toEqual([
+    "Harbour budget",
+    "Harbour walk",
+  ]);
+  const hybrid = await as("bob").query("notes-by-meaning", {
+    mode: "hybrid",
+    text: "garden",
+  });
+  expect(hybrid.data[0]?.row.title).toBe("Garden");
+}, 30_000);

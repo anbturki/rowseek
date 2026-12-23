@@ -1,0 +1,34 @@
+{
+  "name": "rowseek",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Client for the rowseek search server: search your Postgres tables under their own row level security",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "NOTICE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "bun run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anbturki/rowseek.git",
+    "directory": "client"
+  },
+  "homepage": "https://github.com/anbturki/rowseek#readme",
+  "bugs": {
+    "url": "https://github.com/anbturki/rowseek/issues"
+  }
+}
