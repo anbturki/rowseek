@@ -15,7 +15,7 @@ import { SEARCH_MODE, type SearchMode } from "../constants";
 import { throwAppError } from "../errors";
 import { decodeCursor, type SearchCursor } from "./postgres-search-cursor";
 import type { SearchSql } from "./postgres-search-database";
-import { SqlParams } from "./postgres-search-documents";
+import { readAtOf, SqlParams } from "./postgres-search-documents";
 import { withHighlights } from "./postgres-search-highlight";
 import { keywordRanked } from "./postgres-search-keyword";
 import {
@@ -222,7 +222,8 @@ export async function runQuery(
   const index = requireReady(context.index);
   const limit = requireQuery(index, query, context.settings);
   const after = decodeCursor(query.mode, query.cursor);
-  const read: PageRead = { context, query, limit, after };
+  const readAt = await readAtOf(sql);
+  const read: PageRead = { context, query, limit, after, readAt };
   const page = await PAGE_OF_MODE[query.mode](sql, read);
   const isTextual = query.mode !== SEARCH_MODE.vector;
   const wantsHighlights = query.highlight === true && isTextual;

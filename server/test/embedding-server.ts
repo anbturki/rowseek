@@ -11,6 +11,7 @@ function vectorOf(text: string): readonly number[] {
 /** Answers `POST /embeddings` as a local model server does; nothing leaves this machine. */
 export function startEmbeddingServer() {
   const embedded: string[] = [];
+  const beforeAnswers = new Map<string, () => Promise<void>>();
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -20,6 +21,7 @@ export function startEmbeddingServer() {
         readonly model: string;
       };
       embedded.push(...input);
+      for (const text of input) await beforeAnswers.get(text)?.();
       const data = input.map((text, index) => ({
         object: "embedding",
         index,
@@ -33,6 +35,10 @@ export function startEmbeddingServer() {
     url: `http://127.0.0.1:${server.port}`,
     /** Every text it was asked to embed. */
     embedded,
+    /** Runs `work` when `text` arrives, before it is answered. */
+    beforeAnswer(text: string, work: () => Promise<void>): void {
+      beforeAnswers.set(text, work);
+    },
     close: () => server.stop(true),
   };
 }

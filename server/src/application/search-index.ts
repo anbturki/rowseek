@@ -156,10 +156,19 @@ export interface SearchHit {
 
 /** One page of hits in rank order; only `nextCursor: null` ends them. Cursors and positions are opaque base64url text (RFC 4648 section 5). */
 export interface SearchResultPage {
+  /** When the engine began to read this page, on its own clock (opaque text for `currentKeys`). */
+  readonly readAt: string;
   readonly data: readonly SearchHit[];
   readonly nextCursor: string | null;
   /** Only when the query asked for them: each hit's own cursor, in `data`'s order; a query sent with one goes on after that hit. */
   readonly positions?: readonly string[];
+}
+
+/** The hits of one page to check again: their keys, the page's `readAt` and the mode that found them. */
+export interface SearchHitsRead {
+  readonly keys: readonly string[];
+  readonly readAt: string;
+  readonly mode: SearchMode;
 }
 
 /** What one database can do now (`capabilities`), what its server could once its administrator turns an extension on in it (`available`), and the languages it holds. */
@@ -252,6 +261,8 @@ export interface SearchIndex {
     batch: SearchBackfillBatch,
   ): Promise<SearchIndexRecord>;
   query(id: string, query: SearchQuery): Promise<SearchResultPage>;
+  /** The keys whose rows have not changed since the page was read. A caller's rows are read after the page, so a row made readable in between could otherwise be answered for text it no longer holds. */
+  currentKeys(id: string, read: SearchHitsRead): Promise<ReadonlySet<string>>;
   /** Takes the changed rows of an index with a source that are due, oldest first, holding them for the lease: another call takes them only after it. */
   claimChanges(
     id: string,

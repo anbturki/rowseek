@@ -118,7 +118,10 @@ function catalogueCalls(engine: Engine): CatalogueCalls {
   };
 }
 
-type DocumentCalls = Pick<SearchIndex, "advanceBackfill" | "query">;
+type DocumentCalls = Pick<
+  SearchIndex,
+  "advanceBackfill" | "query" | "currentKeys"
+>;
 
 function documentCalls(engine: Engine): DocumentCalls {
   const { inTransaction, reader, settings } = engine;
@@ -130,6 +133,11 @@ function documentCalls(engine: Engine): DocumentCalls {
         const index = await catalogue.findIndex(sql, requireIndexId(id));
         const extensions = await installedExtensions(sql, reader);
         return runQuery(sql, { index, settings, extensions }, query);
+      }),
+    currentKeys: (id, read) =>
+      inTransaction(async (sql) => {
+        const index = await catalogue.findIndex(sql, requireIndexId(id));
+        return documents.currentKeys(sql, index, read);
       }),
   };
 }

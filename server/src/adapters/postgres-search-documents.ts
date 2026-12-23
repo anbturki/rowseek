@@ -1,7 +1,9 @@
 import type {
   SearchDocument,
+  SearchHitsRead,
   SearchIndexRecord,
 } from "../application/search-index";
+import { SEARCH_MODE, SEARCH_STALE_VECTOR_MODE } from "../constants";
 import type { SearchSql, SearchSqlParam } from "./postgres-search-database";
 import { CHANGES } from "./postgres-search-schema";
 import { documentsTableOf } from "./postgres-search-tables";
@@ -23,6 +25,34 @@ export function currentSql(
 ): string {
   const id = `${params.add(index.id)}::pg_catalog.uuid`;
   return `not exists (select from ${CHANGES} c where c.index_id operator(pg_catalog.=) ${id} and c.key operator(pg_catalog.=) d.key)`;
+}
+
+/** When this transaction began, which is before any of its reads: the clock `updated_at` is written on. */
+export async function readAtOf(sql: SearchSql): Promise<string> {
+  const [row] = await sql.query("select pg_catalog.now()::pg_catalog.text");
+  return String(row?.[0]);
+}
+
+/** A changed row is either still queued or its document was written after the page was read. */
+export async function currentKeys(
+  sql: SearchSql,
+  index: SearchIndexRecord,
+  { keys, readAt, mode }: SearchHitsRead,
+): Promise<ReadonlySet<string>> {
+  const staleVectors = index.vector?.embedding?.staleVectors;
+  const isStaleKept =
+    mode === SEARCH_MODE.vector &&
+    staleVectors === SEARCH_STALE_VECTOR_MODE.keep;
+  if (isStaleKept) return new Set(keys);
+  const params = new SqlParams();
+  const current = currentSql(index, params);
+  const rows = await sql.query(
+    `select d.key from ${documentsTableOf(index.id)} d
+     where d.key operator(pg_catalog.=) any (${params.add(keys)}::pg_catalog.text[])
+       and d.updated_at operator(pg_catalog.<) ${params.add(readAt)}::pg_catalog.timestamptz and ${current}`,
+    params.values,
+  );
+  return new Set(rows.map(([key]) => String(key)));
 }
 
 /** The index's configuration as Postgres's own (`pg_catalog.english`), so no configuration of another schema stands in. */

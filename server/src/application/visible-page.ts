@@ -3,6 +3,7 @@ import type {
   SearchHit,
   SearchIndex,
   SearchQuery,
+  SearchResultPage,
   SearchSource,
 } from "./search-index";
 import type { SearchRow, SearchRows } from "./search-ports";
@@ -73,6 +74,20 @@ async function rowsOf(
   return read.rows.readAs(read.caller, source, keys, read.columns);
 }
 
+/** The rows a caller under row level security may be answered for this page: its owner, who reads every row at any time, needs no second look. */
+async function currentRowsOf(
+  read: VisibleRead,
+  { readAt }: SearchResultPage,
+  rows: ReadonlyMap<string, SearchRow>,
+): Promise<ReadonlyMap<string, SearchRow>> {
+  if (read.caller.role === null || !rows.size) return rows;
+  const { mode } = read.query;
+  const keys = [...rows.keys()];
+  const hits = { keys, readAt, mode };
+  const current = await read.engine.currentKeys(read.indexId, hits);
+  return new Map([...rows].filter(([key]) => current.has(key)));
+}
+
 async function engineRead(
   read: VisibleRead,
   after: string | null,
@@ -90,7 +105,8 @@ async function engineRead(
   if (positions === undefined) {
     throw new TypeError("the engine answered no positions");
   }
-  return { page, positions, rows: await rowsOf(read, page.data) };
+  const rows = await rowsOf(read, page.data);
+  return { page, positions, rows: await currentRowsOf(read, page, rows) };
 }
 
 /**

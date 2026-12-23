@@ -144,8 +144,8 @@ export async function runSearchQuery(
   }
   refuseExplain(request);
   const index = await engine.resolveIndex(request.index);
-  requireQueryInput(index, { ...request.query, limit }, settings);
   const columns = await readableColumnsOf(rows, caller, index);
+  requireQueryInput(index, { ...request.query, limit }, settings);
   const notices = deps.catchUpNotices;
   await catchUp({ engine, rows, settings, embedders, notices, now }, index);
   const scope = scopeOf(request, index.id);

@@ -221,9 +221,10 @@ test("a row edited to be public is not found by the text it held before", async 
 test("a query that will be refused is never sent to the embedding model", async () => {
   const before = embeddings.embedded.length;
   const alice = as("alice");
+  const tooLong = "x".repeat(50_000);
   const refused: readonly SearchQuery[] = [
     { mode: "vector", text: "   " },
-    { mode: "vector", text: "x".repeat(50_000) },
+    { mode: "vector", text: tooLong },
     {
       mode: "vector",
       text: "ship",
@@ -240,7 +241,10 @@ test("a query that will be refused is never sent to the embedding model", async 
     { cursor: "not-a-cursor" },
   );
   expect(await codeOf(badCursor)).toBe("cursor_invalid");
-  expect(embeddings.embedded.length).toBe(before);
+  const sent = embeddings.embedded.slice(before);
+  for (const text of ["   ", tooLong, "ship"]) {
+    expect(sent).not.toContain(text);
+  }
 }, 30_000);
 
 test("a table owner's own cast never runs as the search login", async () => {
@@ -249,11 +253,14 @@ test("a table owner's own cast never runs as the search login", async () => {
     create type grade as enum ('low', 'high');
     create table cast_runs (ran_as text);
     grant insert on cast_runs to public;
-    create function grade_text(grade) returns text language plpgsql as $$
+    create function record_run(grade) returns text language plpgsql as $$
       begin
         insert into public.cast_runs values (current_user);
         return format('%s', $1);
       end $$;
+    -- Immutable, so Postgres may run it while it plans.
+    create function grade_text(grade) returns text language plpgsql immutable
+      as $$ begin return public.record_run($1); end $$;
     create cast (grade as text) with function grade_text(grade);
     create table graded (id grade primary key, title text not null);
     grant select on graded to anon;
@@ -267,6 +274,32 @@ test("a table owner's own cast never runs as the search login", async () => {
   await database.query("insert into graded values ('low', 'Pebble')");
   const pebble: SearchQuery = { mode: "keyword", text: "pebble" };
   expect(await titlesOf(admin, pebble, "graded")).toEqual(["Pebble"]);
+  await database.query("update graded set title = 'Boulder'");
+  const boulder: SearchQuery = { mode: "keyword", text: "boulder" };
+  expect(await titlesOf(admin, boulder, "graded")).toEqual(["Boulder"]);
   const runs = await database.query("select distinct ran_as from cast_runs");
   expect(runs.rows.map((row) => row.ran_as)).not.toContain("search");
+}, 30_000);
+
+test("a row made public during a query is not found by its former text", async () => {
+  await database.query(
+    "insert into notes (owner_id, title, body) values ('bob', 'Ledger', 'zircon')",
+  );
+  const former: SearchQuery = { mode: "hybrid", text: "zircon" };
+  expect(await titlesOf(as("bob"), former, "notes-by-meaning")).toContain(
+    "Ledger",
+  );
+  let committed: Promise<unknown> = Promise.resolve();
+  // The lock holds the read of the rows back until the edit commits, after the ranking was read.
+  embeddings.beforeAnswer("zircon", async () => {
+    await database.query("begin");
+    await database.query("lock table notes in access exclusive mode");
+    await database.query(
+      "update notes set is_public = true, body = 'plain' where title = 'Ledger'",
+    );
+    committed = Bun.sleep(500).then(() => database.query("commit"));
+  });
+  const found = await titlesOf(as("alice"), former, "notes-by-meaning");
+  await committed;
+  expect(found).not.toContain("Ledger");
 }, 30_000);

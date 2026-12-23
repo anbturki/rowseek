@@ -4,7 +4,7 @@ import type {
   SearchSourceRead,
   SearchSourceRow,
 } from "../application/search-source-documents";
-import { quotedIdentifier } from "./postgres-text";
+import { keyTextSql, quotedIdentifier } from "./postgres-text";
 
 /** The columns one row is read as, in `sourceRowOf`'s order: every name a quoted identifier the index's catalogue lookup found. */
 function selectedColumns(read: SearchSourceRead): string {
@@ -23,7 +23,7 @@ function selectedColumns(read: SearchSourceRead): string {
   const embedded = read.embedColumns.map(
     (column) => `t.${quotedIdentifier(column)}::pg_catalog.text`,
   );
-  const columns = [`${key}::pg_catalog.text`, ...texts, ...filters, vector];
+  const columns = [keyTextSql(key), ...texts, ...filters, vector];
   return `${[...columns, ...embedded].join(", ")}
     from ${quotedIdentifier(schema)}.${quotedIdentifier(table)} t`;
 }

@@ -18,7 +18,12 @@ import { throwAppError } from "../errors";
 import type { SearchSql } from "./postgres-search-database";
 import { CHANGES, SEARCH } from "./postgres-search-schema";
 import { documentsTableOf } from "./postgres-search-tables";
-import { quotedIdentifier, quotedLiteral, sqlStateOf } from "./postgres-text";
+import {
+  keyTextSql,
+  quotedIdentifier,
+  quotedLiteral,
+  sqlStateOf,
+} from "./postgres-text";
 
 /** The function body's dollar quote: a name holding it is refused, so no name can end the body early. */
 const BODY_TAG = "$search_sync$";
@@ -32,15 +37,8 @@ export function syncFunctionOf(indexId: string): string {
   return `${quotedIdentifier(SEARCH_SCHEMA)}.${quotedIdentifier(name)}`;
 }
 
-/** The first object id an ordinary role can make (PostgreSQL source, `FirstNormalObjectId`). */
-const FIRST_USER_OID = 16_384;
-
-/** The row's key as text. A cast of a type made in this database may be anyone's function and would run as this server's login, so such a key goes through its output function instead. */
 function keyTextOf(index: SearchIndexRecord, row: "old" | "new"): string {
-  const key = `${row}.${quotedIdentifier(index.source.keyColumn)}`;
-  const type = `pg_catalog.pg_typeof(${key})::pg_catalog.oid`;
-  return `case when ${type} operator(pg_catalog.<) ${FIRST_USER_OID}::pg_catalog.oid then (${key})::pg_catalog.text
-      else pg_catalog.format('%s', ${key}) end`;
+  return keyTextSql(`${row}.${quotedIdentifier(index.source.keyColumn)}`);
 }
 
 /** Queues the row's key, or brings its queued change back to now with its tries cleared. */
@@ -57,7 +55,7 @@ function clearStatement(index: SearchIndexRecord): string {
   if (mode !== SEARCH_STALE_VECTOR_MODE.clear) return "";
   const key = keyTextOf(index, "old");
   return `if tg_op operator(pg_catalog.=) 'UPDATE' then
-      update ${documentsTableOf(index.id)} set embedding = null where key operator(pg_catalog.=) (${key});
+      update ${documentsTableOf(index.id)} set embedding = null where key operator(pg_catalog.=) ${key};
     end if;`;
 }
 

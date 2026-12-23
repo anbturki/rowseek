@@ -18,7 +18,7 @@ import {
 } from "./postgres-search-source-rows";
 import { ownerOf } from "./postgres-search-sync";
 import { sourceReadFailureOf } from "./postgres-source-read-failures";
-import { quotedIdentifier, sqlStateOf } from "./postgres-text";
+import { keyTextSql, quotedIdentifier, sqlStateOf } from "./postgres-text";
 
 export interface PostgresSearchRowsConfig {
   readonly database: PostgresSearchDatabase;
@@ -71,7 +71,7 @@ const READABLE_COLUMNS = `select a.attname::pg_catalog.text from pg_catalog.pg_a
 function rowsSqlOf(source: SearchSource, columns: readonly string[]): string {
   const key = `t.${quotedIdentifier(source.keyColumn)}`;
   const shown = columns.map((column) => `t.${quotedIdentifier(column)}`);
-  return `select ${key}::pg_catalog.text, pg_catalog.to_jsonb(r) from ${tableOf(source)} t
+  return `select ${keyTextSql(key)}, pg_catalog.to_jsonb(r) from ${tableOf(source)} t
     cross join lateral (select ${shown.join(", ")}) r
     where ${key} operator(pg_catalog.=) any ($1)`;
 }

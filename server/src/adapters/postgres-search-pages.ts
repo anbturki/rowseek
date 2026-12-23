@@ -29,6 +29,7 @@ export interface PageRead {
   readonly query: SearchQuery;
   readonly limit: number;
   readonly after: SearchCursor | null;
+  readonly readAt: string;
 }
 
 export function depthOf(read: PageRead): number {
@@ -54,6 +55,7 @@ export function pageOf(
   const last = shown.at(-1);
   const hasMore = ranked.length > read.limit && last !== undefined;
   const page = {
+    readAt: read.readAt,
     data: shown.map(({ hit }) => hit),
     nextCursor: hasMore ? cursorAfter(read, last, shown.length - 1) : null,
   };

@@ -11,6 +11,11 @@ export function quotedLiteral(text: string): string {
   return `'${text.replaceAll("'", "''")}'`;
 }
 
+/** A source row's key as text, the same in the queue, the documents and a caller's rows. It goes through the type's output function: `::text` may call a cast that a table's owner made, which would then run as whoever reads. */
+export function keyTextSql(key: string): string {
+  return `pg_catalog.format('%s', ${key})`;
+}
+
 /** The SQLSTATE a `pg` error carries. */
 export function sqlStateOf(error: unknown): string | undefined {
   const hasCode =
