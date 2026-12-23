@@ -28,7 +28,7 @@ function databaseOf({ env }: ServerConfig, logger: Logger) {
     idleTimeoutMs: env.IDLE_TIMEOUT_MS,
     applicationName: PRODUCT_NAME,
     onError: (error) =>
-      logger.error(failureOf(error), "idle database connection failed"),
+      logger.error(failureOf(error), "database connection failed"),
   });
 }
 

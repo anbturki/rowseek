@@ -39,6 +39,8 @@ export function createPostgresDatabase(
     application_name: settings.applicationName,
   });
   pool.on("error", settings.onError);
+  /** The pool listens only to idle connections, and an error nobody listens to ends the process. */
+  pool.on("connect", (client) => client.on("error", settings.onError));
 
   return {
     async transaction(work) {
