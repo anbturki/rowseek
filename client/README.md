@@ -2,7 +2,11 @@
 
 The TypeScript client for the [rowseek](https://github.com/anbturki/rowseek) search server. It has no dependencies and uses only the standard `fetch`, `Request` and `URL`.
 
-It is not on npm yet. Build it from this folder with `bun install` and `bun run build`.
+```sh
+npm install rowseek@next
+```
+
+Alpha: anything may change between versions.
 
 Search as the signed-in user:
 

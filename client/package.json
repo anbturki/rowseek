@@ -1,6 +1,6 @@
 {
   "name": "rowseek",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "type": "module",
   "license": "Apache-2.0",
   "description": "Client for the rowseek search server: search your Postgres tables under their own row level security",
@@ -20,7 +20,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "prepack": "bun run build"
+    "prepack": "bun run build",
+    "version:bump": "npm version --no-git-tag-version --no-workspaces-update --preid alpha"
   },
   "repository": {
     "type": "git",
