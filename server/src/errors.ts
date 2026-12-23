@@ -95,7 +95,7 @@ const REFUSALS = {
   search_query_timeout: {
     status: 503,
     message:
-      "This search took longer than it may. Try a narrower query, or try again shortly.",
+      "This took longer than it may, or waited too long for a table in use. Try again shortly, or try a narrower query.",
   },
   search_batch_too_large: {
     status: 413,

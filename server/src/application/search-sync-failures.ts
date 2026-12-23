@@ -55,8 +55,9 @@ export interface ClaimScope {
   readonly held: HeldChange[];
 }
 
-/** What one sync call has spent: its deadline, the halvings it may still make, whether a read stopped by its limits may be halved, and the claimed batch it works on. */
+/** What one sync call has spent: why the provider takes nothing more in this call (`null` while it answers), its deadline, the halvings it may still make, whether a read stopped by its limits may be halved, and the claimed batch it works on. */
 export interface SyncCall {
+  providerFailure: EmbeddingFailure | null;
   readonly deadlineAt: number;
   splitsLeft: number;
   readonly narrowsStatementLimits: boolean;
@@ -170,15 +171,22 @@ export async function failWith(
   return changes.length;
 }
 
-/** Changes left for their lease with why, no try charged, so a stalled batch shows in the sync state. */
+/** Why changes are left, when they are due again (`null` once their lease ends), and whether the provider was asked about them. */
+export interface Leaving {
+  readonly failure: EmbeddingFailure;
+  readonly retryInSeconds: number | null;
+  readonly wasAsked: boolean;
+}
+
+/** Changes left with why, no try charged, so a stalled batch shows in the sync state. */
 export async function leftWith(
   batch: SyncBatch,
   id: string,
   changes: readonly SearchChange[],
-  failure: EmbeddingFailure,
+  leaving: Leaving,
 ): Promise<BatchOutcome> {
   if (changes.length) {
-    await batch.engine.markChanges(id, { changes, failure });
+    await batch.engine.markChanges(id, { changes, ...leaving });
   }
   return LEFT_FOR_LEASE;
 }
@@ -187,9 +195,7 @@ export async function leftWith(
  * A failure the whole batch shares. A read that failed whole (the
  * database, the table, a time limit the call does not narrow) charges no
  * row: the batch is marked `source_unavailable`, left for its lease, and
- * the call stops. A provider's (down, rate limited, unauthorized, no such
- * model) holds every change for a backoff and stops the call. Anything else
- * is not ours to hold.
+ * the call stops. Anything else is not ours to hold.
  */
 export async function failedWhole(
   batch: SyncBatch,
@@ -197,13 +203,16 @@ export async function failedWhole(
   changes: readonly SearchChange[],
   error: unknown,
 ): Promise<BatchOutcome> {
-  if (error instanceof SourceRowsUnreadable) {
-    return leftWith(batch, id, changes, EMBEDDING_FAILURE.sourceUnavailable);
-  }
-  if (!(error instanceof EmbeddingProviderError)) throw error;
-  const failure = { failure: error.failure, isFinal: false };
-  const failed = await failWith(batch, id, changes, failure);
-  return { synced: 0, failed, isStopped: true };
+  if (!(error instanceof SourceRowsUnreadable)) throw error;
+  const failure = EMBEDDING_FAILURE.sourceUnavailable;
+  const leaving = { failure, retryInSeconds: null, wasAsked: false };
+  return leftWith(batch, id, changes, leaving);
+}
+
+/** Whether the provider refused every input of the claimed batch. */
+function isRefusedWhole({ hasEmbedded, held }: ClaimScope): boolean {
+  if (hasEmbedded) return false;
+  return held.some(({ failure }) => failure === EMBEDDING_FAILURE.rejected);
 }
 
 function isJudged(claim: ClaimScope, { failure }: HeldChange): boolean {
@@ -217,17 +226,23 @@ function isJudged(claim: ClaimScope, { failure }: HeldChange): boolean {
  * later, each only when the same work worked for another row of that batch
  * (so a provider refusing every input, or a database failing every read,
  * charges no one). The rest are marked and stay claimed until their lease
- * frees them.
+ * frees them, and a provider that refused every input is asked nothing more
+ * in this call.
  */
 export async function settleHeld(
   batch: SyncBatch,
-  claim: ClaimScope,
+  call: SyncCall,
   id: string,
 ): Promise<number> {
+  const { claim } = call;
+  if (isRefusedWhole(claim)) call.providerFailure = EMBEDDING_FAILURE.rejected;
   let failed = 0;
   for (const held of claim.held) {
     if (!isJudged(claim, held)) {
-      await leftWith(batch, id, [held.change], held.failure);
+      const { failure } = held;
+      const wasAsked = failure === EMBEDDING_FAILURE.rejected;
+      const leaving = { failure, retryInSeconds: null, wasAsked };
+      await leftWith(batch, id, [held.change], leaving);
       continue;
     }
     const isFinal = held.failure === EMBEDDING_FAILURE.rejected;

@@ -59,6 +59,8 @@ export interface SearchIndexSpec {
 
 /** How far a backfill came: the last source key it wrote (`null` before the first batch) and the rows it wrote. */
 export interface SearchBackfill {
+  /** Goes up with each rebuild. */
+  readonly run: number;
   readonly after: string | null;
   readonly rows: number;
 }
@@ -178,10 +180,12 @@ export interface SearchProbe {
   readonly languages: readonly SearchLanguage[];
 }
 
-/** One backfill batch: the key it read after (the index's `backfill.after` when it read), the documents made from the rows after it, the last key read, and whether the table has no more. */
+/** One backfill batch: the index's `backfill.run` and the key it read after (`backfill.after`) when it read, the documents made from the rows after it, the keys of those whose vector a sync is still to make, the last key read, and whether the table has no more. */
 export interface SearchBackfillBatch {
+  readonly run: number;
   readonly from: string | null;
   readonly documents: readonly SearchDocument[];
+  readonly withoutVector: readonly string[];
   readonly after: string | null;
   readonly isLast: boolean;
 }
@@ -206,6 +210,12 @@ export interface SearchChangesApplied {
   readonly removedKeys: readonly string[];
 }
 
+/** The text of changed rows whose vectors could not be made. */
+export interface SearchTextsWritten {
+  readonly changes: readonly SearchChange[];
+  readonly documents: readonly SearchDocument[];
+}
+
 /** Changes a sync failed on, with why, and the backoff of their next try: `baseSeconds` doubled per earlier try, at most `maxSeconds`. A failure no retry can fix gives `finalAttempts`: each change's tries are set to it at once, so none is taken again until its row changes. */
 export interface SearchChangesFailed {
   readonly changes: readonly SearchChange[];
@@ -215,10 +225,13 @@ export interface SearchChangesFailed {
   readonly finalAttempts: number | null;
 }
 
-/** Changes a sync left for their lease, with why: their reason is kept for the sync state, their tries untouched. */
+/** Changes a sync left with why, their tries untouched: until their lease ends, or for `retryInSeconds` from now. */
 export interface SearchChangesMarked {
   readonly changes: readonly SearchChange[];
   readonly failure: EmbeddingFailure;
+  readonly retryInSeconds: number | null;
+  /** Whether the embedding service failed on them, which puts them behind the others. */
+  readonly wasAsked: boolean;
 }
 
 /** How far an index's documents trail its source: rows waiting, rows that failed every try, and the last failure. */
@@ -270,9 +283,11 @@ export interface SearchIndex {
   ): Promise<readonly SearchChange[]>;
   /** Writes and removes documents and lets go of the changes, in one transaction, only for changes still as they were taken: a row that changed again since (or that a writer holds) is left to its newer change, its document untouched. */
   applyChanges(id: string, applied: SearchChangesApplied): Promise<void>;
+  /** Writes the text of changes still as they were taken, their vectors untouched. The changes stay queued, and keyword search finds the rows meanwhile. */
+  writeTexts(id: string, written: SearchTextsWritten): Promise<void>;
   /** Counts one more try on each change and holds it until its backoff passes; one that changed again since it was taken starts afresh. */
   failChanges(id: string, failed: SearchChangesFailed): Promise<void>;
-  /** Keeps why each change waits on it, its tries and backoff untouched; one that changed again since it was taken is left alone. */
+  /** Keeps why each change waits on it, its tries untouched; one that changed again since it was taken is left alone. */
   markChanges(id: string, marked: SearchChangesMarked): Promise<void>;
   syncState(id: string, maxAttempts: number): Promise<SearchSyncState>;
   /** Whether a change waits that a sync would take now (due, tries left), read without counting the queue: the query path's check. */

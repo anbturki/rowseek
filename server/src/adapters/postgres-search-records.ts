@@ -24,7 +24,7 @@ const CREATED_AT = `pg_catalog.to_char(pg_catalog.timezone('UTC', created_at), '
 
 /** Every column a record is read from, in `recordOf`'s order. */
 export const RECORD_COLUMNS = `id::pg_catalog.text, name, language, fields, vector_dimensions, vector_metric, status, ${CREATED_AT},
-  filters, source_schema, source_table, source_key, vector_column, backfill_after, backfilled_rows::pg_catalog.text, embedding`;
+  filters, source_schema, source_table, source_key, vector_column, backfill_after, backfilled_rows::pg_catalog.text, embedding, backfill_run`;
 
 function shapeError(): TypeError {
   return new TypeError("a search index row holds another shape");
@@ -87,8 +87,8 @@ function listOf(value: unknown): readonly unknown[] {
 export function recordOf(row: readonly unknown[]): SearchIndexRecord {
   const [id, name, language, fields, dimensions, metric, status, createdAt] =
     row;
-  const [filters, schema, table, key, vectorColumn, after, rows, embedding] =
-    row.slice(8);
+  const [filters, schema, table, key, vectorColumn, after, rows] = row.slice(8);
+  const [embedding, backfillRun] = row.slice(15);
   const isKnownShape =
     isOneOf(SEARCH_LANGUAGES, language) &&
     isOneOf(SEARCH_INDEX_STATUSES, status);
@@ -102,7 +102,11 @@ export function recordOf(row: readonly unknown[]): SearchIndexRecord {
     vector: vectorOf([dimensions, metric, vectorColumn], embedding),
     source: sourceOf(schema, table, key),
     status,
-    backfill: { after: textOrNull(after), rows: Number(rows) },
+    backfill: {
+      run: Number(backfillRun),
+      after: textOrNull(after),
+      rows: Number(rows),
+    },
     createdAt: new Date(String(createdAt)),
   };
 }

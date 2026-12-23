@@ -1,7 +1,11 @@
-import { SEARCH_INDEX_STATUS, type SearchSettingsDocument } from "../constants";
+import {
+  EMBEDDING_FAILURE,
+  SEARCH_INDEX_STATUS,
+  type SearchSettingsDocument,
+} from "../constants";
+import { EmbeddingProviderError } from "../embeddings/embedding-provider";
 import type {
   SearchBackfillBatch,
-  SearchDocument,
   SearchIndex,
   SearchIndexRecord,
 } from "./search-index";
@@ -44,14 +48,30 @@ function batchSizeOf(
   return embedder === null ? size : Math.min(size, settings.syncBatchSize);
 }
 
+type BatchDocuments = Pick<SearchBackfillBatch, "documents" | "withoutVector">;
+
+function isRejected(error: unknown): boolean {
+  return (
+    error instanceof EmbeddingProviderError &&
+    error.failure === EMBEDDING_FAILURE.rejected
+  );
+}
+
+/** One input the provider refuses fails its whole call, so that batch is written as text and the sync, which narrows a refusal to its row, makes the vectors. */
 async function documentsOf(
   rows: readonly SearchSourceRow[],
   run: BackfillRun,
   embedder: SearchEmbedderHandle | null,
-): Promise<readonly SearchDocument[]> {
-  if (embedder === null)
-    return rows.map((row) => documentOf(row, run.settings));
-  return embeddedDocuments(rows, embedder, run.settings);
+): Promise<BatchDocuments> {
+  const texts = rows.map((row) => documentOf(row, run.settings));
+  if (embedder === null) return { documents: texts, withoutVector: [] };
+  try {
+    const documents = await embeddedDocuments(rows, embedder, run.settings);
+    return { documents, withoutVector: [] };
+  } catch (error) {
+    if (!isRejected(error)) throw error;
+    return { documents: texts, withoutVector: texts.map(({ key }) => key) };
+  }
 }
 
 /** One batch read from the source after the index's last key: as many rows as one write takes, a row whose key no document takes left out so the backfill moves past it; the last when the table had no more. */
@@ -62,14 +82,15 @@ async function nextBatch(
   embedder: SearchEmbedderHandle | null,
 ): Promise<SearchBackfillBatch> {
   const limit = batchSizeOf(run.settings, embedder);
-  const from = index.backfill.after;
+  const { run: backfillRun, after: from } = index.backfill;
   const rows = await run.rows.rowsAfter(read, { after: from, limit });
   const kept = fittingPrefix(rows, run.settings);
   const keyed = kept.filter(({ key }) => isDocumentKeyKept(key));
-  const documents = await documentsOf(keyed, run, embedder);
+  const made = await documentsOf(keyed, run, embedder);
   const isWhole = kept.length === rows.length;
   const after = kept.at(-1)?.key ?? from;
-  return { from, after, documents, isLast: isWhole && rows.length < limit };
+  const isLast = isWhole && rows.length < limit;
+  return { run: backfillRun, from, after, ...made, isLast };
 }
 
 export interface BackfillRun {

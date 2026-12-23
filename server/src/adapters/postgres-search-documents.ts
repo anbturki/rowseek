@@ -27,6 +27,16 @@ export function currentSql(
   return `not exists (select from ${CHANGES} c where c.index_id operator(pg_catalog.=) ${id} and c.key operator(pg_catalog.=) d.key)`;
 }
 
+/** As `currentSql`, but keeps a document whose text is its row's and whose vector alone is still to be made. */
+export function currentTextSql(
+  index: SearchIndexRecord,
+  params: SqlParams,
+): string {
+  const id = `${params.add(index.id)}::pg_catalog.uuid`;
+  return `not exists (select from ${CHANGES} c where c.index_id operator(pg_catalog.=) ${id} and c.key operator(pg_catalog.=) d.key
+    and c.text_at is distinct from c.changed_at)`;
+}
+
 /** When this transaction began, which is before any of its reads: the clock `updated_at` is written on. */
 export async function readAtOf(sql: SearchSql): Promise<string> {
   const [row] = await sql.query("select pg_catalog.now()::pg_catalog.text");
@@ -45,7 +55,8 @@ export async function currentKeys(
     staleVectors === SEARCH_STALE_VECTOR_MODE.keep;
   if (isStaleKept) return new Set(keys);
   const params = new SqlParams();
-  const current = currentSql(index, params);
+  const currentOf = mode === SEARCH_MODE.vector ? currentSql : currentTextSql;
+  const current = currentOf(index, params);
   const rows = await sql.query(
     `select d.key from ${documentsTableOf(index.id)} d
      where d.key operator(pg_catalog.=) any (${params.add(keys)}::pg_catalog.text[])
@@ -106,17 +117,35 @@ function payloadOf(
 }
 
 /** One statement for the whole batch: each document's row made from its JSON, replaced on its key. */
-export async function writeDocuments(
+export function writeDocuments(
   sql: SearchSql,
   index: SearchIndexRecord,
   documents: readonly SearchDocument[],
+): Promise<void> {
+  const hasVectors = index.vector !== null;
+  return write(sql, index, documents, hasVectors ? "with" : "without");
+}
+
+/** As `writeDocuments`, the vector each row already has left as it is. */
+export function writeTexts(
+  sql: SearchSql,
+  index: SearchIndexRecord,
+  documents: readonly SearchDocument[],
+): Promise<void> {
+  return write(sql, index, documents, "without");
+}
+
+async function write(
+  sql: SearchSql,
+  index: SearchIndexRecord,
+  documents: readonly SearchDocument[],
+  vectors: keyof typeof EMBEDDING_SQL,
 ): Promise<void> {
   if (!documents.length) return;
   const params = new SqlParams();
   const payload = params.add(payloadOf(index, documents));
   const body = bodyOf(index, params);
-  const embedding =
-    index.vector === null ? EMBEDDING_SQL.without : EMBEDDING_SQL.with;
+  const embedding = EMBEDDING_SQL[vectors];
   await sql.query(
     `insert into ${documentsTableOf(index.id)} (key, body, content, filters${embedding.column})
      select d.key, ${body}, d.content, d.filters${embedding.value}

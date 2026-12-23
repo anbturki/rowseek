@@ -7,6 +7,7 @@ import {
   SearchError,
   type SearchQuery,
 } from "../../client/src/index";
+import { DEFAULT_SEARCH_SETTINGS } from "../src/constants";
 import { startEmbeddingServer } from "./embedding-server";
 import { OWNER_DATABASE_URL, startServer, tokenOf } from "./search-server";
 
@@ -36,13 +37,23 @@ async function titlesOf(
   return titles.sort();
 }
 
-async function whenReady(index: string): Promise<void> {
+async function until(
+  what: string,
+  isTrue: () => Promise<boolean>,
+): Promise<void> {
   const deadline = Date.now() + 15_000;
-  while ((await admin.indexes.get(index)).status !== "ready") {
-    if (Date.now() > deadline) throw new Error(`${index} never became ready`);
+  while (!(await isTrue())) {
+    if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
     await Bun.sleep(50);
   }
 }
+
+const whenReady = (index: string) =>
+  until(`${index} is ready`, async () => {
+    return (await admin.indexes.get(index)).status === "ready";
+  });
+
+const syncOf = async (index: string) => (await admin.indexes.get(index)).sync;
 
 async function codeOf(work: Promise<unknown>): Promise<string | null> {
   const error = await work.then(
@@ -334,4 +345,175 @@ test("a row made public during a query is not found by its former text", async (
   const found = await titlesOf(as("alice"), former, "notes-by-meaning");
   await committed;
   expect(found).not.toContain("Ledger");
+}, 30_000);
+
+test("an embedding service that is down or refuses a row hides no row from keyword search", async () => {
+  await database.query(`
+    create table anchors (id int primary key, title text not null);
+    alter table anchors owner to app_owner;
+    insert into anchors values (1, 'anchor one'), (2, 'anchor refused'), (3, 'anchor three')`);
+  embeddings.refuse("anchor refused");
+  const name = "anchors";
+  const embedding = {
+    model: "self-hosted/all-minilm",
+    dimensions: 384,
+    columns: ["title"],
+  } as const;
+  await admin.indexes.create({
+    name,
+    source: { table: name },
+    fields: [{ column: "title" }],
+    embedding,
+  });
+  await whenReady(name);
+  const anchor: SearchQuery = { mode: "keyword", text: "anchor" };
+  const vector = embeddings.vectorOf("tree");
+  const byMeaning: SearchQuery = { mode: "vector", vector };
+  expect(await titlesOf(admin, anchor, name)).toEqual([
+    "anchor one",
+    "anchor refused",
+    "anchor three",
+  ]);
+  await until("the refused row alone has failed", async () => {
+    const { pending, failed } = await syncOf(name);
+    return pending === 0 && failed === 1;
+  });
+  expect(await titlesOf(admin, byMeaning, name)).toEqual([
+    "anchor one",
+    "anchor three",
+  ]);
+
+  embeddings.setDown(true);
+  await database.query(`
+    update anchors set title = 'capstan one' where id = 1;
+    insert into anchors select n, 'capstan ' || n from generate_series(11, 18) n`);
+  const capstan: SearchQuery = { mode: "keyword", text: "capstan" };
+  await until("the new text is found", async () => {
+    return (await titlesOf(admin, capstan, name)).length === 9;
+  });
+  expect(await titlesOf(admin, anchor, name)).not.toContain("capstan one");
+  expect(await titlesOf(admin, byMeaning, name)).toEqual(["anchor three"]);
+  // Longer than the tries a row gets take.
+  await Bun.sleep(4_000);
+  expect(await syncOf(name)).toMatchObject({
+    pending: 9,
+    failed: 1,
+    lastFailure: "unavailable",
+  });
+  embeddings.setDown(false);
+  await until("the vectors are made", async () => {
+    return (await titlesOf(admin, byMeaning, name)).length === 10;
+  });
+}, 60_000);
+
+test("a rebuild or drop that has to wait holds up nobody else's reads", async () => {
+  const reader = new Client({ connectionString: OWNER_DATABASE_URL });
+  await reader.connect();
+  const longestReadDuring = async (work: Promise<unknown>) => {
+    let isDone = false;
+    const settled = work.finally(() => {
+      isDone = true;
+    });
+    settled.catch(() => undefined);
+    let longest = 0;
+    while (!isDone) {
+      const from = performance.now();
+      await database.query("select count(*) from anchors");
+      longest = Math.max(longest, performance.now() - from);
+      await Bun.sleep(20);
+    }
+    return longest;
+  };
+  try {
+    await reader.query("begin");
+    await reader.query("select count(*) from anchors");
+    const rebuild = admin.indexes.rebuild("anchors");
+    expect(await longestReadDuring(rebuild)).toBeLessThan(1_000);
+    await rebuild;
+    const drop = admin.indexes.remove("anchors");
+    const refusal = codeOf(drop);
+    expect(await longestReadDuring(drop)).toBeLessThan(1_000);
+    expect(await refusal).toBe("search_query_timeout");
+    await reader.query("commit");
+    await admin.indexes.remove("anchors");
+  } finally {
+    await reader.end();
+  }
+}, 30_000);
+
+test("a misspelt query still leaves out what it excludes", async () => {
+  const titles = (text: string) => titlesOf(admin, { mode: "keyword", text });
+  expect(await titles("harbourr")).toContain("Harbour walk");
+  const without = await titles("harbourr -walk");
+  expect(without).toContain("Harbour salary");
+  expect(without).not.toContain("Harbour walk");
+  expect(await titles('harbourr -"harbour walk"')).not.toContain(
+    "Harbour walk",
+  );
+}, 30_000);
+
+test("a rebuild during the first fill does not bring back a row's former text", async () => {
+  const name = "ledgers";
+  await database.query(`
+    create table ledgers (id int primary key, title text not null);
+    alter table ledgers owner to app_owner;
+    insert into ledgers values (1, 'umbrage')`);
+  let isRebuilt = false;
+  embeddings.beforeAnswer("umbrage", async () => {
+    if (isRebuilt) return;
+    isRebuilt = true;
+    await database.query("update ledgers set title = 'plain' where id = 1");
+    await admin.indexes.rebuild(name);
+  });
+  await admin.indexes.create({
+    name,
+    source: { table: name },
+    fields: [{ column: "title" }],
+    embedding: {
+      model: "self-hosted/all-minilm",
+      dimensions: 384,
+      columns: ["title"],
+    },
+  });
+  await whenReady(name);
+  expect(isRebuilt).toBe(true);
+  const titles = (text: string) =>
+    titlesOf(admin, { mode: "keyword", text }, name);
+  expect(await titles("umbrage")).toEqual([]);
+  expect(await titles("plain")).toEqual(["plain"]);
+}, 30_000);
+
+test("rows the embedding service fails on do not keep the rows behind them from their vectors", async () => {
+  const name = "crates";
+  await database.query(`
+    create table crates (id int primary key, title text not null);
+    alter table crates owner to app_owner`);
+  await admin.indexes.create({
+    name,
+    source: { table: name },
+    fields: [{ column: "title" }],
+    embedding: {
+      model: "self-hosted/all-minilm",
+      dimensions: 384,
+      columns: ["title"],
+    },
+  });
+  await whenReady(name);
+  const { syncBatchSize } = DEFAULT_SEARCH_SETTINGS;
+  const failingRows = 3 * syncBatchSize;
+  // Keys sort as text: a batch of refused rows, two batches that each hold one row the service fails on, then a good row.
+  for (let at = 0; at < syncBatchSize; at += 1) {
+    embeddings.refuse(`crate ${1_000 + at}`);
+  }
+  embeddings.failOn(`crate ${1_000 + syncBatchSize}`);
+  embeddings.failOn(`crate ${1_000 + 2 * syncBatchSize}`);
+  await database.query(
+    "insert into crates select n, 'crate ' || n from generate_series(1000, $1::int) n",
+    [1_000 + failingRows],
+  );
+  // A query would sync the row itself; asking for the index does not.
+  await until("only the rows it fails on have no vector", async () => {
+    const { pending, failed } = await syncOf(name);
+    return pending + failed === syncBatchSize + 2;
+  });
 }, 30_000);

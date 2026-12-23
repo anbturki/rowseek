@@ -36,7 +36,8 @@ const SELECT_PAGE = `select ${RECORD_COLUMNS} from ${INDEXES}
   where $1::pg_catalog.uuid is null or id operator(pg_catalog.<) $1::pg_catalog.uuid
   order by id desc limit $2`;
 const DELETE_ONE = `delete from ${INDEXES} where id operator(pg_catalog.=) $1::pg_catalog.uuid returning id`;
-const RESTART = `update ${INDEXES} set status = $2, backfill_after = null, backfilled_rows = 0
+const RESTART = `update ${INDEXES} set status = $2, backfill_after = null, backfilled_rows = 0,
+    backfill_run = backfill_run operator(pg_catalog.+) 1
   where id operator(pg_catalog.=) $1::pg_catalog.uuid returning ${RECORD_COLUMNS}`;
 /** Moves the backfill on only from where the batch read: a call that lost the race to another writes nothing. */
 const ADVANCE = `update ${INDEXES} set status = $2, backfill_after = $3, backfilled_rows = backfilled_rows operator(pg_catalog.+) $4
@@ -47,8 +48,8 @@ const ADVANCE = `update ${INDEXES} set status = $2, backfill_after = $3, backfil
 const COUNT = `select pg_catalog.count(*)::pg_catalog.int4 from ${INDEXES}`;
 /** Two creates at once would both count below the limit; the lock is held to the end of the create's transaction and conflicts only with itself and writes (PostgreSQL 18 docs, 13.3.1). */
 const HOLD_CATALOGUE = `lock table ${INDEXES} in share row exclusive mode`;
-/** One backfill at a time per index: the row lock is held to the batch's commit. */
-const HOLD_INDEX = `select 1 from ${INDEXES} where id operator(pg_catalog.=) $1::pg_catalog.uuid for update`;
+/** One backfill at a time per index: the row lock is held to the batch's commit. It lets the writers through whose queued changes refer to the row. */
+const HOLD_INDEX = `select 1 from ${INDEXES} where id operator(pg_catalog.=) $1::pg_catalog.uuid for no key update`;
 
 /** PostgreSQL 18 Appendix A. */
 const UNIQUE_VIOLATION = "23505";

@@ -10,13 +10,15 @@ import type {
 import {
   EMBEDDING_FAILURES,
   isOneOf,
+  SEARCH_INDEX_STATUS,
   SEARCH_SCHEMA,
   SEARCH_STALE_VECTOR_MODE,
   SEARCH_SYNC_NAME_PREFIX,
 } from "../constants";
 import { throwAppError } from "../errors";
+import { limitLockWaits } from "./postgres-lock-waits";
 import type { SearchSql } from "./postgres-search-database";
-import { CHANGES, SEARCH } from "./postgres-search-schema";
+import { CHANGES, INDEXES, SEARCH } from "./postgres-search-schema";
 import { documentsTableOf } from "./postgres-search-tables";
 import {
   keyTextSql,
@@ -129,10 +131,8 @@ export async function placeSyncTrigger(
   index: SearchIndexRecord,
 ): Promise<void> {
   const owner = await requireOwner(sql, index.source);
-  const { drop, create } = syncTriggerStatements(index);
   await sql.query(TAKE_ROLE, [owner]).catch(placementRefusalOf);
-  await sql.query(drop);
-  await sql.query(create).catch(placementRefusalOf);
+  await sql.query(syncTriggerStatement(index)).catch(placementRefusalOf);
   await sql.query(TAKE_ROLE, [NO_ROLE]);
 }
 
@@ -153,34 +153,33 @@ function watchedColumnsOf(index: SearchIndexRecord): string[] {
   return [...new Set(names)];
 }
 
-/** After each insert, delete and update of a watched column, row by row. A `truncate` fires none: a rebuild catches it up. */
-export function syncTriggerStatements(index: SearchIndexRecord): {
-  readonly create: string;
-  readonly drop: string;
-} {
+/** After each insert, delete and update of a watched column, row by row. A `truncate` fires none: a rebuild catches it up. Replacing a trigger waits for writers alone, where dropping one waits for readers too (PostgreSQL 18 docs, 13.3.1). */
+export function syncTriggerStatement(index: SearchIndexRecord): string {
   const { schema, table } = index.source;
   const name = `${SEARCH_SYNC_NAME_PREFIX.trigger}${hexOf(index.id)}`;
   const trigger = quotedIdentifier(name);
   const target = `${quotedIdentifier(schema)}.${quotedIdentifier(table)}`;
   const columns = watchedColumnsOf(index).map(quotedIdentifier).join(", ");
-  return {
-    create: `create trigger ${trigger} after insert or delete or update of ${columns} on ${target}
-      for each row execute function ${syncFunctionOf(index.id)}()`,
-    drop: `drop trigger if exists ${trigger} on ${target}`,
-  };
+  return `create or replace trigger ${trigger} after insert or delete or update of ${columns} on ${target}
+      for each row execute function ${syncFunctionOf(index.id)}()`;
 }
 
 const CHANGED_AT = "changed_at::pg_catalog.text";
 
+/** An index being filled keeps its changes: a batch read before one could be written after it. The status is read with the changes, so a rebuild cannot start in between. */
+const IS_READY = `exists (select from ${INDEXES} i where i.id operator(pg_catalog.=) $1::pg_catalog.uuid
+        and i.status operator(pg_catalog.=) ${quotedLiteral(SEARCH_INDEX_STATUS.ready)})`;
+
 const CLAIM = `with due as (
-    select key from ${CHANGES}
-    where index_id operator(pg_catalog.=) $1::pg_catalog.uuid
+    select key, asked_at, retry_at from ${CHANGES}
+    where index_id operator(pg_catalog.=) $1::pg_catalog.uuid and ${IS_READY}
       and retry_at operator(pg_catalog.<=) pg_catalog.clock_timestamp()
       and attempts operator(pg_catalog.<) $3
-    order by retry_at, key limit $2 for update skip locked)
-  update ${CHANGES} c set retry_at = pg_catalog.clock_timestamp() operator(pg_catalog.+) pg_catalog.make_interval(secs => $4)
+    order by asked_at nulls first, retry_at, key limit $2 for update skip locked),
+  claimed as (update ${CHANGES} c set retry_at = pg_catalog.clock_timestamp() operator(pg_catalog.+) pg_catalog.make_interval(secs => $4)
   from due where c.index_id operator(pg_catalog.=) $1::pg_catalog.uuid and c.key operator(pg_catalog.=) due.key
-  returning c.key, c.${CHANGED_AT}`;
+  returning c.key, c.${CHANGED_AT}, due.asked_at, due.retry_at)
+  select key, changed_at from claimed order by asked_at nulls first, retry_at, key`;
 
 /** Two lists zipped into rows (PostgreSQL 18 docs, 7.2.1.4 `ROWS FROM`): the multi-argument `unnest` is that form unqualified, so it is written out. */
 const TAKEN = `rows from (pg_catalog.unnest($2::pg_catalog.text[]), pg_catalog.unnest($3::pg_catalog.text[])) as taken(key, changed_at)`;
@@ -201,6 +200,19 @@ const RELEASE = `delete from ${CHANGES} c using ${TAKEN} where ${IS_TAKEN}`;
 const FRESH = `select c.key from ${CHANGES} c, ${TAKEN} where ${IS_TAKEN}
   order by c.key for update of c skip locked`;
 
+/** As `FRESH`, but only the changes whose text is not in their document yet. */
+const TEXTLESS = `select c.key from ${CHANGES} c, ${TAKEN} where ${IS_TAKEN}
+    and c.text_at is distinct from c.changed_at
+  order by c.key for update of c skip locked`;
+
+const TEXT_WRITTEN = `update ${CHANGES} c set text_at = c.changed_at from ${TAKEN} where ${IS_TAKEN}`;
+
+/** A key a writer queued meanwhile keeps that change: the document's text may be older. */
+const QUEUE_VECTORS = `insert into ${CHANGES} (index_id, key, changed_at, text_at)
+  select $1::pg_catalog.uuid, k.key, t.at, t.at
+  from pg_catalog.unnest($2::pg_catalog.text[]) as k(key), (select pg_catalog.clock_timestamp() as at) t
+  on conflict (index_id, key) do nothing`;
+
 /** `least` and `coalesce` are SQL syntax, not functions, so they take no schema (PostgreSQL 18 docs, 9.18). */
 const FAIL = `update ${CHANGES} c set last_failure = $4,
     attempts = coalesce($7::pg_catalog.int4, c.attempts operator(pg_catalog.+) 1),
@@ -208,7 +220,11 @@ const FAIL = `update ${CHANGES} c set last_failure = $4,
       secs => least($6::pg_catalog.float8, $5::pg_catalog.float8 operator(pg_catalog.*) pg_catalog.power(2, c.attempts)))
   from ${TAKEN} where ${IS_TAKEN}`;
 
-const MARK = `update ${CHANGES} c set last_failure = $4 from ${TAKEN} where ${IS_TAKEN}`;
+/** `make_interval` of `null` is `null`, so the change keeps its `retry_at`. */
+const MARK = `update ${CHANGES} c set last_failure = $4,
+    retry_at = coalesce(pg_catalog.clock_timestamp() operator(pg_catalog.+) pg_catalog.make_interval(secs => $5::pg_catalog.float8), c.retry_at),
+    asked_at = case when $6 then pg_catalog.now() else c.asked_at end
+  from ${TAKEN} where ${IS_TAKEN}`;
 
 const STATE = `select
     pg_catalog.count(*) filter (where attempts operator(pg_catalog.<) $2)::pg_catalog.int4,
@@ -243,14 +259,51 @@ function takenParams(indexId: string, changes: readonly SearchChange[]) {
 }
 
 /** The keys of the taken changes no newer change has superseded, each locked until the transaction ends. */
-export async function lockFreshChanges(
+export function lockFreshChanges(
   sql: SearchSql,
   indexId: string,
   changes: readonly SearchChange[],
 ): Promise<ReadonlySet<string>> {
+  return lockedKeys(sql, FRESH, indexId, changes);
+}
+
+/** As `lockFreshChanges`, without those whose document has their text already. */
+export function lockTextlessChanges(
+  sql: SearchSql,
+  indexId: string,
+  changes: readonly SearchChange[],
+): Promise<ReadonlySet<string>> {
+  return lockedKeys(sql, TEXTLESS, indexId, changes);
+}
+
+async function lockedKeys(
+  sql: SearchSql,
+  statement: string,
+  indexId: string,
+  changes: readonly SearchChange[],
+): Promise<ReadonlySet<string>> {
   if (!changes.length) return new Set();
-  const rows = await sql.query(FRESH, takenParams(indexId, changes));
+  const rows = await sql.query(statement, takenParams(indexId, changes));
   return new Set(rows.map(([key]) => String(key)));
+}
+
+export async function markTextWritten(
+  sql: SearchSql,
+  indexId: string,
+  changes: readonly SearchChange[],
+): Promise<void> {
+  await sql.query(TEXT_WRITTEN, takenParams(indexId, changes));
+}
+
+/** Leaves the vectors of rows a backfill has just written to the sync. */
+export async function queueVectors(
+  sql: SearchSql,
+  indexId: string,
+  keys: readonly string[],
+): Promise<void> {
+  if (!keys.length) return;
+  await limitLockWaits(sql);
+  await sql.query(QUEUE_VECTORS, [indexId, keys]);
 }
 
 export async function releaseChanges(
@@ -283,6 +336,8 @@ export async function markChanges(
   await sql.query(MARK, [
     ...takenParams(indexId, marked.changes),
     marked.failure,
+    marked.retryInSeconds,
+    marked.wasAsked,
   ]);
 }
 

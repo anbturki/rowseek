@@ -11,6 +11,11 @@ import {
 import { requireDocuments } from "../application/search-rules";
 import { SEARCH_INDEX_STATUS } from "../constants";
 import { throwAppError } from "../errors";
+import {
+  LOCK_NOT_AVAILABLE,
+  limitLockWaits,
+  untilLocked,
+} from "./postgres-lock-waits";
 import * as catalogue from "./postgres-search-catalogue";
 import type {
   PostgresSearchIndexConfig,
@@ -24,6 +29,7 @@ import {
   probeDatabase,
 } from "./postgres-search-probe";
 import { runQuery } from "./postgres-search-queries";
+import { queueVectors } from "./postgres-search-sync";
 import { syncCalls } from "./postgres-search-sync-calls";
 import { sqlStateOf } from "./postgres-text";
 
@@ -37,7 +43,8 @@ const PROGRAM_LIMIT_EXCEEDED = "54000";
 
 function refusalOf(error: unknown): never {
   const state = sqlStateOf(error);
-  if (state === QUERY_CANCELED) throwAppError("search_query_timeout");
+  const isTooLong = state === QUERY_CANCELED || state === LOCK_NOT_AVAILABLE;
+  if (isTooLong) throwAppError("search_query_timeout");
   if (state === PROGRAM_LIMIT_EXCEEDED)
     throwAppError("search_document_invalid");
   throw error;
@@ -48,6 +55,8 @@ interface Engine {
   readonly settings: PostgresSearchIndexConfig["settings"];
   readonly reader: ExtensionReader;
   inTransaction<T>(work: (sql: SearchSql) => Promise<T>): Promise<T>;
+  /** For work that locks a source table: it waits its turn without holding up those who come after. */
+  onSourceTable<T>(work: (sql: SearchSql) => Promise<T>): Promise<T>;
 }
 
 async function rebuild(engine: Engine, sql: SearchSql, id: string) {
@@ -70,10 +79,12 @@ async function advance(
   );
   const isOurs =
     index.status === SEARCH_INDEX_STATUS.backfilling &&
+    index.backfill.run === batch.run &&
     index.backfill.after === batch.from;
   if (!isOurs) return index;
   requireDocuments(index, batch.documents, engine.settings);
   await documents.writeDocuments(sql, index, batch.documents);
+  await queueVectors(sql, index.id, batch.withoutVector);
   const step = { ...batch, rows: batch.documents.length };
   return (await catalogue.advanceBackfill(sql, index.id, step)) ?? index;
 }
@@ -91,11 +102,11 @@ type CatalogueCalls = Pick<
 >;
 
 function catalogueCalls(engine: Engine): CatalogueCalls {
-  const { inTransaction, reader, settings } = engine;
+  const { inTransaction, onSourceTable, reader, settings } = engine;
   return {
     probe: () => inTransaction((sql) => probeDatabase(sql, reader)),
     createIndex: (spec) =>
-      inTransaction(async (sql) => {
+      onSourceTable(async (sql) => {
         requireSpec(spec, await probeDatabase(sql, reader), settings);
         const extensions = await installedExtensions(sql, reader);
         return catalogue.createIndex(sql, spec, extensions, settings);
@@ -109,12 +120,12 @@ function catalogueCalls(engine: Engine): CatalogueCalls {
       return inTransaction((sql) => catalogue.listIndexes(sql, limit, after));
     },
     dropIndex: (id) =>
-      inTransaction((sql) => catalogue.dropIndex(sql, requireIndexId(id))),
+      onSourceTable((sql) => catalogue.dropIndex(sql, requireIndexId(id))),
     countDocuments: (ids) =>
       inTransaction((sql) =>
         countDocuments(sql, ids, settings.maxCountedDocuments),
       ),
-    rebuildIndex: (id) => inTransaction((sql) => rebuild(engine, sql, id)),
+    rebuildIndex: (id) => onSourceTable((sql) => rebuild(engine, sql, id)),
   };
 }
 
@@ -148,16 +159,24 @@ export function createPostgresSearchIndex({
   settings,
   trustedExtensionOwners,
 }: PostgresSearchIndexConfig): SearchIndex {
+  const { statementTimeoutMs } = settings;
+  function pinned<T>(work: (sql: SearchSql) => Promise<T>): Promise<T> {
+    return database.transaction(async (sql) => {
+      await sql.query(PIN_SESSION, [String(statementTimeoutMs)]);
+      return work(sql);
+    });
+  }
   const engine: Engine = {
     settings,
     reader: { trustedOwners: trustedExtensionOwners },
-    inTransaction: (work) =>
-      database
-        .transaction(async (sql) => {
-          await sql.query(PIN_SESSION, [String(settings.statementTimeoutMs)]);
+    inTransaction: (work) => pinned(work).catch(refusalOf),
+    onSourceTable: (work) =>
+      untilLocked(statementTimeoutMs, () =>
+        pinned(async (sql) => {
+          await limitLockWaits(sql);
           return work(sql);
-        })
-        .catch(refusalOf),
+        }),
+      ).catch(refusalOf),
   };
   return {
     ...catalogueCalls(engine),

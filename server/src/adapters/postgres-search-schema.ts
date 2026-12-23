@@ -1,4 +1,5 @@
 import {
+  EMBEDDING_FAILURE,
   POSTGRES_IDENTIFIER_MAX_BYTES,
   SEARCH_DOCUMENTS_TABLE_PREFIX,
   SEARCH_INDEX_STATUS,
@@ -9,6 +10,7 @@ import {
   SEARCH_VECTOR_DIMENSIONS,
   SEARCH_VECTOR_METRICS,
 } from "../constants";
+import { limitLockWaits, untilLocked } from "./postgres-lock-waits";
 import type {
   PostgresSearchDatabase,
   SearchSql,
@@ -66,6 +68,33 @@ const CHANGES_TABLE = `create table ${CHANGES} (
   primary key (index_id, key)
 )`;
 
+/** The `changed_at` of the change whose text is in the row's document already, its vector still to be made. A trigger moves `changed_at` on, so any later change is told apart. */
+const TEXT_AT = `alter table ${CHANGES} add column text_at pg_catalog.timestamptz`;
+
+/** When the embedding service last failed on the change: those it was never asked about, then those asked longest ago, go first, so no number of failing rows holds the others back. */
+const ASKED_AT = `alter table ${CHANGES} add column asked_at pg_catalog.timestamptz`;
+const CHANGES_ORDER = `create index changes_order on ${CHANGES} (index_id, asked_at nulls first, retry_at, key)`;
+
+/** How often an index's backfill started over: what a batch read before a rebuild may not be written after it. */
+const BACKFILL_RUN = `alter table ${INDEXES} add column backfill_run pg_catalog.int4 not null default 1`;
+
+/** Rows 0.1.0-alpha.3 charged for a failing embedding service, or gave up on without writing their text. On every start, since a server of that version may still run beside this one. */
+const TRY_CHARGED_AGAIN = `with charged as (
+  select index_id, key from ${CHANGES}
+  where attempts operator(pg_catalog.>) 0 and (
+    last_failure operator(pg_catalog.=) any (${textArray([
+      EMBEDDING_FAILURE.unavailable,
+      EMBEDDING_FAILURE.rateLimited,
+      EMBEDDING_FAILURE.unauthorized,
+      EMBEDDING_FAILURE.modelUnavailable,
+      EMBEDDING_FAILURE.malformed,
+    ])})
+    or (last_failure operator(pg_catalog.=) ${quotedLiteral(EMBEDDING_FAILURE.rejected)}
+      and (text_at is null or text_at operator(pg_catalog.<>) changed_at)))
+  for update skip locked)
+  update ${CHANGES} c set attempts = 0, retry_at = pg_catalog.clock_timestamp() from charged
+  where c.index_id operator(pg_catalog.=) charged.index_id and c.key operator(pg_catalog.=) charged.key`;
+
 const STEPS: readonly SchemaStep[] = [
   {
     version: 1,
@@ -75,6 +104,7 @@ const STEPS: readonly SchemaStep[] = [
       `create index changes_due on ${CHANGES} (index_id, retry_at)`,
     ],
   },
+  { version: 2, statements: [TEXT_AT, ASKED_AT, CHANGES_ORDER, BACKFILL_RUN] },
 ];
 
 const DOCUMENTS_OF_ROW = `${quotedLiteral(SEARCH_DOCUMENTS_TABLE_PREFIX)} operator(pg_catalog.||) pg_catalog.replace(i.id::pg_catalog.text, '-', '')`;
@@ -105,11 +135,24 @@ async function ensureSchema(sql: SearchSql): Promise<void> {
   }
 }
 
+const INSTALL_WAIT_MS = 60_000;
+
 /** Makes or upgrades the search schema; replicas starting together take turns. */
-export function installSearchSchema(
+export async function installSearchSchema(
   database: PostgresSearchDatabase,
 ): Promise<void> {
+  await untilLocked(INSTALL_WAIT_MS, () => install(database));
+  await untilLocked(INSTALL_WAIT_MS, () =>
+    database.transaction(async (sql) => {
+      await limitLockWaits(sql);
+      await sql.query(TRY_CHARGED_AGAIN);
+    }),
+  );
+}
+
+function install(database: PostgresSearchDatabase): Promise<void> {
   return database.transaction(async (sql) => {
+    await limitLockWaits(sql);
     await sql.query(HOLD_INSTALL);
     await ensureSchema(sql);
     await sql.query(

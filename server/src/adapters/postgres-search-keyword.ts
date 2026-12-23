@@ -8,9 +8,10 @@ import type {
 } from "../constants";
 import {
   configurationOf,
-  currentSql,
+  currentTextSql,
   type SqlParams,
 } from "./postgres-search-documents";
+import { splitExclusions } from "./postgres-search-exclusions";
 import { filterSqlOf } from "./postgres-search-filters";
 import type { InstalledExtension } from "./postgres-search-probe";
 import { documentsTableOf } from "./postgres-search-tables";
@@ -72,29 +73,42 @@ export function keywordRanked(read: KeywordRead, params: SqlParams): string {
     NORMALIZATION_OF_SCALING[read.settings.keywordScoreScaling],
   );
   const filters = filterSqlOf(read.index, read.filters, params);
-  const current = currentSql(read.index, params);
+  const current = currentTextSql(read.index, params);
   return `select m.key, m.score, pg_catalog.row_number() over (order by m.score desc, m.key) as rank
     from (select d.key, pg_catalog.ts_rank_cd(d.body, q.query, ${normalization}::pg_catalog.int4)::pg_catalog.float8 as score
       from ${documentsTableOf(read.index.id)} d, (select ${query} as query) q
       where d.body operator(pg_catalog.@@) q.query and ${filters} and ${current}) m`;
 }
 
+function excludedSql(
+  index: SearchIndexRecord,
+  excluded: string | null,
+  params: SqlParams,
+): string {
+  if (excluded === null) return "true";
+  const configuration = `${params.add(configurationOf(index))}::pg_catalog.regconfig`;
+  return `not d.body operator(pg_catalog.@@) pg_catalog.websearch_to_tsquery(${configuration}, ${params.add(excluded)})`;
+}
+
 /**
  * Rows whose text holds a word like one of the query's, spelt a little
  * wrong: pg_trgm's `word_similarity` over the fields' text, at least the
  * session's `pg_trgm.word_similarity_threshold` (pg_trgm docs, the pattern
- * it gives for misspellings), best first.
+ * it gives for misspellings), best first; never a row that holds what the
+ * query excludes with `-`.
  */
 export function typoRanked(
   read: KeywordRead,
   trigram: InstalledExtension,
   params: SqlParams,
 ): string {
-  const text = params.add(read.text);
+  const { wanted, excluded } = splitExclusions(read.text);
+  const text = params.add(wanted);
+  const kept = excludedSql(read.index, excluded, params);
   const filters = filterSqlOf(read.index, read.filters, params);
-  const current = currentSql(read.index, params);
+  const current = currentTextSql(read.index, params);
   return `select d.key, ${trigram.schema}.word_similarity(${text}, d.content)::pg_catalog.float8 as score
     from ${documentsTableOf(read.index.id)} d
-    where ${text} operator(${trigram.schema}.<%) d.content and ${filters} and ${current}
+    where ${text} operator(${trigram.schema}.<%) d.content and ${kept} and ${filters} and ${current}
     order by score desc, d.key`;
 }

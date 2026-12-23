@@ -298,9 +298,9 @@ export interface SearchSettingsDocument {
   readonly syncBatchSize: number;
   /** Batches one sync call runs before it answers. */
   readonly syncBatchesPerCall: number;
-  /** Tries a changed row gets before it stays failed until it changes again. */
+  /** Tries a changed row that cannot be read gets before it stays failed until it changes again; an embedding service that is down charges none. */
   readonly syncMaxAttempts: number;
-  /** The wait before a failed row's first retry; each later one doubles it. */
+  /** The wait before a failed row's first retry, each later one doubling it, and between two tries while an embedding service is down. */
   readonly syncRetryBaseSeconds: number;
   /** The longest wait between two tries of a row. */
   readonly syncRetryMaxSeconds: number;

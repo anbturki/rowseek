@@ -38,6 +38,10 @@ export async function startServer(embeddingUrl: string) {
     SEARCH_JWT_ALLOWED_ROLES: "authenticated",
     SEARCH_ANONYMOUS_ROLE: "anon",
     SEARCH_SYNC_INTERVAL_MS: "50",
+    SEARCH_SYNC_RETRY_BASE_SECONDS: "1",
+    SEARCH_SYNC_RETRY_MAX_SECONDS: "1",
+    SEARCH_SYNC_MAX_ATTEMPTS: "2",
+    SEARCH_SYNC_CALL_DEADLINE_MS: "1000",
     SEARCH_LOG_LEVEL: process.env.TEST_LOG_LEVEL ?? "error",
     SEARCH_SELF_HOSTED_EMBEDDING_URL: embeddingUrl,
   });

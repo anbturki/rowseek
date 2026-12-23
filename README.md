@@ -163,8 +163,10 @@ Text and queries are sent to an embedding model only for an index made with `emb
 - **Very common words are slow.** Every match is ranked, so a word in all of 100,000 rows took 1.3 to 2.5 seconds on a laptop, where a word in 2,000 rows took under 0.1. A query stops at `SEARCH_STATEMENT_TIMEOUT_MS`.
 - **A rare match behind many hidden ones is slow to reach.** The server reads up to 1,000 hits for one page. Past that it returns a short page with a cursor, which also tells the caller that rows it cannot read matched.
 - **`TRUNCATE` is not followed.** Rebuild the index after one. Until then the removed rows are never returned, since every hit is read back from the table.
-- **Making an index briefly locks its table for writes,** while the trigger is added.
-- **An edited row leaves the results until its new text is indexed.** That is usually before the next query answers. While an embedding service is down it can last longer, so old text is never matched for someone who may only read the new one.
+- **Making or rebuilding an index briefly locks its table for writes,** while the trigger is set. Dropping one locks it for reads too. When the table is in use, the server waits for it in short tries of 0.2 seconds, so nobody queues behind it for longer, and answers `503` after `SEARCH_STATEMENT_TIMEOUT_MS`.
+- **An edited row leaves the results until its new text is indexed.** That is usually before the next query answers, so old text is never matched for someone who may only read the new one.
+- **Without its vector, a row is found by its words only.** While the embedding service is down, keyword search follows your changes, and vector search leaves the changed rows out unless the index keeps stale vectors. The vectors are tried again every 30 seconds until the service is back.
+- **A row the model itself refuses has no vector until it changes.** Its words are still found. It counts as `failed`, or stays `pending` and is tried again every five minutes when no other row of its batch was accepted, since the service may be at fault. An index can be `ready` with either.
 - **There is no rate limit.** Put the server behind a proxy that has one before opening it to the internet.
 - **Indexed text is a second copy.** It lives in `_search`, which only the server's login and superusers can read.
 

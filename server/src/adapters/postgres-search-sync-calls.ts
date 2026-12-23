@@ -20,6 +20,7 @@ type SyncCalls = Pick<
   SearchIndex,
   | "claimChanges"
   | "applyChanges"
+  | "writeTexts"
   | "failChanges"
   | "markChanges"
   | "syncState"
@@ -55,6 +56,17 @@ export function syncCalls({ settings, inTransaction }: SyncEngine): SyncCalls {
         await documents.deleteDocuments(sql, index, removed);
         await documents.writeDocuments(sql, index, written);
         await sync.releaseChanges(sql, index.id, released);
+      }),
+    writeTexts: (id, { changes, documents: texts }) =>
+      inTransaction(async (sql) => {
+        const index = await readyIndex(sql, id);
+        requireDocuments(index, texts, settings);
+        const textless = await sync.lockTextlessChanges(sql, index.id, changes);
+        const isTextless = ({ key }: { readonly key: string }) =>
+          textless.has(key);
+        const written = changes.filter(isTextless);
+        await documents.writeTexts(sql, index, texts.filter(isTextless));
+        await sync.markTextWritten(sql, index.id, written);
       }),
     failChanges: (id, failed) =>
       inTransaction(async (sql) => {
